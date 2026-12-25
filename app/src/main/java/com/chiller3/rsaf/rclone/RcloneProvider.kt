@@ -50,6 +50,7 @@ import com.chiller3.rsaf.binding.rcbridge.RbFile
 import com.chiller3.rsaf.binding.rcbridge.Rcbridge
 import com.chiller3.rsaf.extension.toException
 import com.chiller3.rsaf.extension.toSingleLineString
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -476,6 +477,11 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
     private val thumbnailTaskPool =
         Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors())
 
+    // Writing to the thumbnail pipe blocks for as long as the client app keeps its end open without
+    // reading from it. This must never happen on thumbnailTaskPool or else a client app that
+    // abandons enough file descriptors will prevent all other thumbnails from being generated.
+    private val thumbnailWritePool = Executors.newCachedThreadPool()
+
     private val trustStoreListener = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == KeyChain.ACTION_TRUST_STORE_CHANGED) {
@@ -573,6 +579,8 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
 
         thumbnailTaskPool.shutdown()
         thumbnailTaskPool.awaitTermination(Long.MAX_VALUE, TimeUnit.DAYS)
+        // Do not wait for this since the tasks may be blocked on client apps.
+        thumbnailWritePool.shutdown()
     }
 
     override fun onSharedPreferenceChanged(sharedPreferences: SharedPreferences?, key: String?) {
@@ -1359,31 +1367,49 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
             // Since we're accessing the data through ProxyFd, we don't need to try and keep the
             // process alive during this process.
 
-            mediaInput.use { input ->
+            val data = try {
+                mediaInput.use { input ->
+                    val bitmap = Thumbnailer.createThumbnail(
+                        input.fileDescriptor,
+                        mimeType,
+                        Size(sizeHint.x, sizeHint.y),
+                        signal,
+                    )
+
+                    try {
+                        signal?.throwIfCanceled()
+
+                        ByteArrayOutputStream().also {
+                            bitmap.compress(Bitmap.CompressFormat.PNG, 0, it)
+                        }
+                    } finally {
+                        bitmap.recycle()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to generate thumbnail", e)
+
                 // We'll try to close with an error message if possible, in case the client is able
                 // to make use of that. There's no other way of indicating an error or that a
                 // thumbnail is unavailable. A client that doesn't check for errors will just see an
                 // empty file.
-                ParcelFileDescriptor.AutoCloseOutputStream(thumbnailOutput).use { output ->
-                    try {
-                        val bitmap = Thumbnailer.createThumbnail(
-                            input.fileDescriptor,
-                            mimeType,
-                            Size(sizeHint.x, sizeHint.y),
-                            signal,
-                        )
+                try {
+                    thumbnailOutput.closeWithError(e.toSingleLineString())
+                } catch (e: IOException) {
+                    Log.w(TAG, "Failed to close thumbnail pipe", e)
+                }
 
-                        try {
-                            signal?.throwIfCanceled()
+                return
+            }
 
-                            bitmap.compress(Bitmap.CompressFormat.PNG, 0, output)
-                        } finally {
-                            bitmap.recycle()
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to generate thumbnail", e)
-                        thumbnailOutput.closeWithError(e.toSingleLineString())
+            thumbnailWritePool.submit {
+                try {
+                    ParcelFileDescriptor.AutoCloseOutputStream(thumbnailOutput).use {
+                        data.writeTo(it)
                     }
+                } catch (e: IOException) {
+                    // The client likely lost interest in the thumbnail.
+                    Log.d(TAG, "Failed to write thumbnail", e)
                 }
             }
         }
