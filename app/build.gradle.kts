@@ -160,7 +160,6 @@ android {
         buildConfigField("String", "DOCUMENTS_AUTHORITY",
             "APPLICATION_ID + \".documents\"")
 
-        resValue("string", "app_name", "@string/app_name_release")
     }
     androidResources {
         generateLocaleConfig = true
@@ -182,6 +181,8 @@ android {
         }
 
         getByName("release") {
+            applicationIdSuffix = ".thumbfix"
+            resValue("string", "app_name", "RSAF thumbfix")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
@@ -204,7 +205,7 @@ android {
             isEnable = true
             isUniversalApk = false
             reset()
-            include(*abis)
+            include("arm64-v8a", "x86_64")
         }
     }
     lint {
@@ -567,7 +568,7 @@ val rcbridgeRaw = tasks.register("rcbridgeRaw") {
                 "bind",
                 "-v",
                 "-o", rcbridgeRawAar.get().asFile.absolutePath,
-                "-target=android",
+                "-target=android/arm64,android/amd64",
                 "-androidapi=${android.defaultConfig.minSdk}",
                 "-javapkg=${android.namespace}.binding",
                 "-trimpath",
